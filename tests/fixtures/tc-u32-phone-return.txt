@@ -1,0 +1,6 @@
+filter protocol ip pref 17861 u32 chain 0
+filter protocol ip pref 17861 u32 chain 0 fh 800: ht divisor 1
+filter protocol ip pref 17861 u32 chain 0 fh 800::861 order 2145 key ht 800 bkt 0 terminal flowid ??? not_in_hw
+  match c0a88903/ffffffff at 16
+  action order 1: mirred (Ingress Redirect to device tun0) stolen
+  index 1 ref 1 bind 1

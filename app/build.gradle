@@ -1,0 +1,25 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'io.github.thesmallhancat.tetherback'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'io.github.thesmallhancat.tetherback'
+        minSdk 26
+        targetSdk 36
+        versionCode 15
+        versionName '0.3.0'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+}

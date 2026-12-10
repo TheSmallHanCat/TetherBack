@@ -1,0 +1,23 @@
+# Build output
+build/
+app/build/
+dist/
+app/src/main/assets/urt-upstream-agent.jar
+
+# IDE and Gradle
+.gradle/
+.idea/
+*.iml
+local.properties
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local toolchains and diagnostics exported from devices
+.tools/
+diagnostics/
+tetherback-logs-*/
+tetherback-logs-*.zip
+windows-ics-report.json
