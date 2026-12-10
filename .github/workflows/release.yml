@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Publish release
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check tag against versionName
+        run: |
+          version=$(sed -n "s/^ *versionName '\([0-9.]*\)' *$/\1/p" app/build.gradle)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match versionName $version in app/build.gradle"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platforms;android-36 build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: false
+
+      - name: Build signed APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.TETHERBACK_KEYSTORE_BASE64 }}
+          TETHERBACK_KEY_ALIAS: ${{ secrets.TETHERBACK_KEY_ALIAS }}
+          TETHERBACK_KEYSTORE_PASSWORD: ${{ secrets.TETHERBACK_KEYSTORE_PASSWORD }}
+        run: |
+          export TETHERBACK_KEYSTORE="$RUNNER_TEMP/release.p12"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$TETHERBACK_KEYSTORE"
+          python scripts/build_apk.py --release --sdk "$ANDROID_HOME" --jdk "$JAVA_HOME"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'EOF' > "$RUNNER_TEMP/notes.md"
+          import json
+          import os
+          report = json.load(open("dist/build-report.json", encoding="utf-8"))
+          cert = next(line.split(": ", 1)[1] for line in report["signature_verification"].splitlines()
+                      if line.startswith("Signer #1 certificate SHA-256 digest"))
+          repo = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['GITHUB_REF_NAME']}"
+          print(f"APK SHA-256: `{report['sha256']}`\n")
+          print(f"Signing certificate SHA-256: `{cert}`\n")
+          print(f"Installation and usage: [简体中文]({repo}/README.md) | [English]({repo}/README.en.md)")
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/tetherback-*.apk \
+            --verify-tag --title "TetherBack ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"

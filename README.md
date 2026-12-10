@@ -37,9 +37,9 @@ TetherBack 是一款需要 Root 权限的 Android 应用。电脑通过 USB 把 
 
 ## 安装
 
-登录 GitHub 后，可在 [Actions](https://github.com/TheSmallHanCat/TetherBack/actions/workflows/ci.yml) 页面打开最近一次成功的运行，下载 `tetherback-apk` 构建产物；也可以按下文自行构建。
+从 [Releases](https://github.com/TheSmallHanCat/TetherBack/releases/latest) 下载最新的 `tetherback-<版本>.apk` 安装。发布版使用固定的签名，后续版本可以直接覆盖升级；每个版本的说明中都附有 APK 和签名证书的 SHA-256，可用于校验。
 
-CI 每次构建都使用临时生成的调试签名，不同构建之间不能覆盖安装。需要长期使用并升级的，请用自己的签名构建。
+[Actions](https://github.com/TheSmallHanCat/TetherBack/actions/workflows/ci.yml) 中的 `tetherback-apk` 构建产物（需登录 GitHub 下载）是每次提交的开发版，每次构建都使用临时生成的调试签名，不能与发布版或其他开发版互相覆盖安装。
 
 ## 使用
 
@@ -114,6 +114,7 @@ python scripts/build_apk.py --sdk "$ANDROID_HOME" --jdk "$JAVA_HOME"
 - 签名：首次构建会在 `build/debug.keystore` 生成本地开发密钥，之后的构建沿用它，因此可以覆盖安装。
 - 辅助程序：每次构建都会从 `upstream-agent/` 重新生成 `urt-upstream-agent.jar`，这个文件不纳入版本控制。
 - 版本号：统一从 `app/build.gradle` 读取。
+- 发布签名：加上 `--release`，并通过环境变量 `TETHERBACK_KEYSTORE`、`TETHERBACK_KEY_ALIAS`、`TETHERBACK_KEYSTORE_PASSWORD` 指定密钥库、别名和密码，产物为 `dist/tetherback-<版本>.apk`。推送 `v<版本>` 标签后，CI 会用仓库 Secrets 中的密钥自动构建并创建 Release。
 
 `build.gradle` 和 `settings.gradle` 只用于在 Android Studio 中导入工程、做代码索引。正式构建请使用上面的脚本；用 Gradle 构建前，需要先运行一次 `python scripts/build_upstream_agent.py`。
 

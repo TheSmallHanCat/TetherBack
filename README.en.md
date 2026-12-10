@@ -40,9 +40,9 @@ Tested on Android 17 with KernelSU, using Windows 10 ICS as the uplink. Android 
 
 ## Installation
 
-Sign in to GitHub, open the latest successful run on the [Actions](https://github.com/TheSmallHanCat/TetherBack/actions/workflows/ci.yml) page and download the `tetherback-apk` artifact, or build it yourself as described below.
+Download the latest `tetherback-<version>.apk` from [Releases](https://github.com/TheSmallHanCat/TetherBack/releases/latest). Releases are signed with a fixed key, so later versions install over earlier ones. The notes of each release list the SHA-256 of the APK and of the signing certificate for verification.
 
-Each CI build is signed with a freshly generated debug key, so CI builds cannot be installed over one another. For long-term use with upgrades, build with your own key.
+The `tetherback-apk` artifact on the [Actions](https://github.com/TheSmallHanCat/TetherBack/actions/workflows/ci.yml) page (GitHub sign-in required) is a development build of each commit. Each one is signed with a freshly generated debug key and cannot be installed over a release or another development build.
 
 ## Usage
 
@@ -117,6 +117,7 @@ If several JDKs are installed, pass `--jdk` explicitly.
 - Signing: the first build creates a local development key at `build/debug.keystore`; later builds reuse it, so they can be installed over each other.
 - Helper: `urt-upstream-agent.jar` is regenerated from `upstream-agent/` on every build and is not tracked in Git.
 - Version: read from `app/build.gradle`.
+- Release signing: add `--release` and set `TETHERBACK_KEYSTORE`, `TETHERBACK_KEY_ALIAS` and `TETHERBACK_KEYSTORE_PASSWORD` to the keystore, alias and password; the output is `dist/tetherback-<version>.apk`. Pushing a `v<version>` tag makes CI build with the key stored in the repository secrets and create the release.
 
 `build.gradle` and `settings.gradle` exist only for importing the project into Android Studio and code indexing. Use the script above for builds. To build with Gradle, run `python scripts/build_upstream_agent.py` once first.
 

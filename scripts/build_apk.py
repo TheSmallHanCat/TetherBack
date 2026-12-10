@@ -15,7 +15,11 @@ import zipfile
 
 from android_toolchain import PLATFORM, ROOT, build_tools, discover_jdk, discover_sdk
 
-
+# Release signing reads these variables; apksigner takes the password from the
+# environment so it never appears on a command line.
+RELEASE_KEYSTORE = "TETHERBACK_KEYSTORE"
+RELEASE_KEY_ALIAS = "TETHERBACK_KEY_ALIAS"
+RELEASE_PASSWORD = "TETHERBACK_KEYSTORE_PASSWORD"
 
 
 def run(arguments: list[str | Path], label: str) -> str:
@@ -31,7 +35,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk")
     parser.add_argument("--jdk")
+    parser.add_argument("--release", action="store_true",
+                        help=f"sign with the key named by {RELEASE_KEYSTORE}, {RELEASE_KEY_ALIAS} and {RELEASE_PASSWORD}")
     args = parser.parse_args()
+    if args.release:
+        missing = [name for name in (RELEASE_KEYSTORE, RELEASE_KEY_ALIAS, RELEASE_PASSWORD) if not os.environ.get(name)]
+        if missing:
+            raise RuntimeError("Release signing requires " + ", ".join(missing))
     metadata = (ROOT / "app/build.gradle").read_text(encoding="utf-8")
     version_code = re.search(r"^\s*versionCode\s+(\d+)\s*$", metadata, re.MULTILINE)
     version_name = re.search(r"^\s*versionName\s+'([0-9]+\.[0-9]+\.[0-9]+)'\s*$", metadata, re.MULTILINE)
@@ -61,7 +71,7 @@ def main() -> None:
     res = work / "resources.zip"
     unsigned = work / "unsigned.apk"
     aligned = work / "aligned.apk"
-    output = ROOT / f"dist/tetherback-{version}-debug.apk"
+    output = ROOT / (f"dist/tetherback-{version}.apk" if args.release else f"dist/tetherback-{version}-debug.apk")
     signed = work / "signed.apk"
     manifest = work / "AndroidManifest.xml"
     # AGP injects the package automatically; aapt2's standalone linker needs it explicitly.
@@ -85,17 +95,22 @@ def main() -> None:
         for file in sorted(dex.glob("*.dex")):
             apk.write(file, file.name)
     run([tools / ("zipalign" + ext), "-f", "4", unsigned, aligned], "Align APK")
-    keystore = ROOT / "build/debug.keystore"
-    if not keystore.exists():
-        run([keytool, "-genkeypair", "-keystore", keystore, "-storepass", "android", "-keypass", "android",
-             "-alias", "androiddebugkey", "-dname", "CN=TetherBack Development", "-keyalg", "RSA",
-             "-keysize", "2048", "-validity", "10000"], "Create project-local development signing key")
     signer = [java, "-jar", tools / "lib/apksigner.jar"]
-    run([*signer, "sign", "--ks", keystore, "--ks-key-alias", "androiddebugkey", "--ks-pass", "pass:android",
-         "--key-pass", "pass:android", "--out", signed, aligned], "Sign development APK")
-    verification = run([*signer, "verify", "--verbose", signed], "Verify APK signature")
+    if args.release:
+        run([*signer, "sign", "--ks", os.environ[RELEASE_KEYSTORE], "--ks-key-alias", os.environ[RELEASE_KEY_ALIAS],
+             "--ks-pass", "env:" + RELEASE_PASSWORD, "--out", signed, aligned], "Sign release APK")
+    else:
+        keystore = ROOT / "build/debug.keystore"
+        if not keystore.exists():
+            run([keytool, "-genkeypair", "-keystore", keystore, "-storepass", "android", "-keypass", "android",
+                 "-alias", "androiddebugkey", "-dname", "CN=TetherBack Development", "-keyalg", "RSA",
+                 "-keysize", "2048", "-validity", "10000"], "Create project-local development signing key")
+        run([*signer, "sign", "--ks", keystore, "--ks-key-alias", "androiddebugkey", "--ks-pass", "pass:android",
+             "--key-pass", "pass:android", "--out", signed, aligned], "Sign development APK")
+    verification = run([*signer, "verify", "--verbose", "--print-certs", signed], "Verify APK signature")
     shutil.copy2(signed, output)
-    report = {"apk": str(output), "version_name": version, "version_code": int(code), "bytes": output.stat().st_size,
+    report = {"apk": str(output), "version_name": version, "version_code": int(code),
+              "signing": "release" if args.release else "debug", "bytes": output.stat().st_size,
               "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
               "sdk": str(sdk), "jdk": str(jdk), "build_tools": tools.name,
               "signature_verification": verification.strip()}
