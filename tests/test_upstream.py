@@ -304,7 +304,9 @@ def test_status_shared_lock_and_health_exclusive_lock_contract(env, tmp_path):
         assert status.returncode == 0, status.stdout + status.stderr
         assert status.stdout.strip() == "UPSTREAM_STATE=IDLE"
     finally:
-        shared.wait(timeout=5)
+        # The holder exits after its 5-second sleep; killing it early would leave
+        # the sleeping child holding the shared lock.
+        shared.wait(timeout=15)
 
     exclusive = hold("x")
     try:
