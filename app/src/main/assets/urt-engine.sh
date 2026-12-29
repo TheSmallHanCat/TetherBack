@@ -309,6 +309,9 @@ interface_link_state() {
         if interface_missing "$1"; then printf 'MISSING\n'; else printf 'UNKNOWN\n'; fi
         return
     fi
+    if [ "$2" = usb ]; then
+        case "$link_output " in *NO-CARRIER*|*' state DOWN '*) printf 'DOWN\n'; return ;; esac
+    fi
     case "$link_output" in *'<UP,'*|*',UP,'*|*',UP>'*|*'<UP>'*) printf 'UP\n' ;; *) printf 'DOWN\n' ;; esac
 }
 
@@ -393,7 +396,7 @@ probe_cmd() {
     probe_link_states=""
     probe_saved_ifs=$IFS; IFS=,
     for probe_iface in $USB_IFACES; do
-        probe_one_state=$(interface_link_state "$probe_iface")
+        probe_one_state=$(interface_link_state "$probe_iface" usb)
         probe_link_states="${probe_link_states}${probe_link_states:+,}$probe_iface:$probe_one_state"
     done
     IFS=$probe_saved_ifs
@@ -410,7 +413,7 @@ validate_start_inputs() {
     case "$USB_IF" in *[!A-Za-z0-9_.-]*) fail INVALID_INTERFACE "interface names contain unsupported characters" ;; esac
     case "$REQUESTED_HOTSPOT_IF" in *[!A-Za-z0-9_.-]*) fail INVALID_INTERFACE "interface names contain unsupported characters" ;; esac
     csv_has "$USB_IFACES" "$USB_IF" || fail USB_INTERFACE_UNSUPPORTED "USB_IF is not a detected USB gadget interface"
-    [ "$(interface_link_state "$USB_IF")" = UP ] || fail USB_LINK_NOT_READY "USB interface is not UP; wait for the PC USB adapter before starting"
+    [ "$(interface_link_state "$USB_IF" usb)" = UP ] || fail USB_LINK_NOT_READY "USB interface is not UP; wait for the PC USB adapter before starting"
     [ "$(interface_link_state "$REQUESTED_HOTSPOT_IF")" = UP ] || fail HOTSPOT_LINK_NOT_READY "hotspot interface is not UP; enable the Wi-Fi hotspot before starting"
     [ "$HOTSPOT_IF" = "$REQUESTED_HOTSPOT_IF" ] || fail HOTSPOT_NOT_TETHERED "HOTSPOT_IF is not the detected tether interface"
     [ -n "$HOTSPOT_IP" ] && validate_ipv4 "$HOTSPOT_IP" || fail HOTSPOT_ADDRESS_MISSING "hotspot IPv4 address is unavailable"
@@ -600,6 +603,8 @@ EOF
                 [ "$action_ok" = 1 ] || tc_cleanup_pending=1 ;;
             TC_QDISC)
                 if interface_missing "$a"; then :
+                elif [ -n "$b" ] && ! usb_link=$(run_ip -o link show dev "$a" 2>/dev/null); then action_ok=0
+                elif [ -n "$b" ] && [ "${usb_link%%:*}" != "$b" ]; then :
                 else
                     qdisc_state=$(run_tc qdisc show dev "$a" 2>/dev/null); query_status=$?
                     if [ "$query_status" != 0 ]; then
@@ -898,6 +903,17 @@ phone_apply_tc() {
     if [ "$phone_tc_has_clsact" != 1 ]; then
         record TC_QDISC "$BASE_USB_IF" || return 1
         run_checked_mutation tc qdisc add dev "$BASE_USB_IF" clsact || return 1
+    elif [ -f "$STATE_DIR/upstream/state" ]; then
+        # Upstream normally stops first. The last user releases our shared clsact
+        # only if the USB interface has not been replaced and no filters remain.
+        shared_index=$(awk -F= -v usb="$BASE_USB_IF" '
+            $1=="UPSTREAM_STATE" { active=($2=="ACTIVE") }
+            $1=="USB_IF" { same=($2==usb) }
+            $1=="USB_INDEX" { idx=$2 }
+            $1=="CLSACT_CREATED" { owned=($2==1) }
+            END { if (active && same && owned) print idx }
+        ' "$STATE_DIR/upstream/state") || return 1
+        if [ -n "$shared_index" ]; then record TC_QDISC "$BASE_USB_IF" "$shared_index" || return 1; fi
     fi
     record TC_FILTER "$BASE_USB_IF" "$PHONE_TC_PREF" "$PHONE_RETURN_IP" "$TUN_IF" "$PHONE_TC_NODE" || return 1
     run_checked_mutation tc filter add dev "$BASE_USB_IF" ingress protocol ip pref "$PHONE_TC_PREF" handle "::$PHONE_TC_NODE" u32 \
@@ -942,7 +958,7 @@ phone_start_cmd() {
     [ "$(phone_state_value)" = IDLE ] || fail PHONE_RECOVERY_REQUIRED "phone state exists; run phone-stop before phone-start"
     [ ! -e "$(phone_manifest_file)" ] || fail PHONE_RECOVERY_REQUIRED "phone manifest remains; run phone-stop before phone-start"
     [ ! -e "$(phone_recovery_file)" ] || fail PHONE_RECOVERY_REQUIRED "phone recovery marker remains; run phone-stop before phone-start"
-    lock_state || fail BUSY "another engine operation is in progress"
+    lock_state || fail ROOT_BUSY "another engine operation is in progress"
     trap 'unlock_state' EXIT
     [ "$(cfg_get STATE 2>/dev/null)" = ACTIVE ] || fail PHONE_BASE_NOT_ACTIVE "base engine changed before phone-start"
     [ "$(phone_state_value)" = IDLE ] && [ ! -e "$(phone_manifest_file)" ] && [ ! -e "$(phone_recovery_file)" ] || fail PHONE_RECOVERY_REQUIRED "phone state changed before phone-start"
@@ -980,7 +996,7 @@ phone_stop_cmd() {
     [ "$#" = 1 ] || fail INVALID_ARGUMENTS "phone-stop STATE_DIR"
     validate_state_dir "$1"; STATE_DIR=$1
     [ -d "$STATE_DIR" ] || { emit PHONE_STATE IDLE; return 0; }
-    lock_state || fail BUSY "another engine operation is in progress"
+    lock_state || fail ROOT_BUSY "another engine operation is in progress"
     trap 'unlock_state' EXIT
     phone_cleanup_locked || { emit ERROR_CODE RECOVERY_REQUIRED; emit MESSAGE "phone changes could not be fully removed; retry phone-stop"; exit 1; }
     unlock_state; trap - EXIT
@@ -1048,6 +1064,15 @@ abort_start_or_recover() {
     fail RECOVERY_REQUIRED "rollback incomplete; run stop and retry until STATE=IDLE"
 }
 
+calculate_deadline() {
+    DEADLINE_UPTIME=$((STARTED_AT + MAX_RUNTIME_SECONDS))
+    if [ -n "$REQUESTED_DEADLINE" ]; then
+        [ "$REQUESTED_DEADLINE" -gt "$STARTED_AT" ] 2>/dev/null || fail DEADLINE_EXPIRED "HARD_DEADLINE_UPTIME must be in the future"
+        [ "$REQUESTED_DEADLINE" -le $((STARTED_AT + 28800)) ] 2>/dev/null || fail DEADLINE_TOO_FAR "HARD_DEADLINE_UPTIME exceeds the maximum runtime window"
+        if [ "$REQUESTED_DEADLINE" -lt "$DEADLINE_UPTIME" ]; then DEADLINE_UPTIME=$REQUESTED_DEADLINE; fi
+    fi
+}
+
 start_cmd() {
     [ "$#" = 6 ] || [ "$#" = 7 ] || [ "$#" = 8 ] || fail INVALID_ARGUMENTS "start STATE_DIR USB_IF HOTSPOT_IF PHONE_IP PC_GATEWAY DNS_IP [MAX_RUNTIME_SECONDS] [HARD_DEADLINE_UPTIME]"
     STATE_DIR=$1; USB_IF=$2; REQUESTED_HOTSPOT_IF=$3; PHONE_IP=$4; PC_GATEWAY=$5; DNS_IP=${6:-}; MAX_RUNTIME_SECONDS=${7:-1800}; REQUESTED_DEADLINE=${8:-}
@@ -1066,10 +1091,14 @@ start_cmd() {
     if [ "$existing_state" = ACTIVE ]; then
         base_journal_present || fail RECOVERY_REQUIRED "active session rollback manifest is missing or empty"
         [ "$(cfg_get USB_IF)" = "$USB_IF" ] && [ "$(cfg_get HOTSPOT_IF)" = "$REQUESTED_HOTSPOT_IF" ] && [ "$(cfg_get PHONE_IP)" = "$PHONE_IP" ] && [ "$(cfg_get PC_GATEWAY)" = "$PC_GATEWAY" ] && [ "$(cfg_get DNS_IP)" = "$DNS_IP" ] && [ "$(cfg_get MAX_RUNTIME_SECONDS 2>/dev/null || printf 1800)" = "$MAX_RUNTIME_SECONDS" ] || fail ALREADY_ACTIVE "a different configuration is already active"
-        [ -z "$REQUESTED_DEADLINE" ] || [ "$(cfg_get DEADLINE_UPTIME)" = "$REQUESTED_DEADLINE" ] || fail ALREADY_ACTIVE "a different deadline is already active"
+        if [ -n "$REQUESTED_DEADLINE" ]; then
+            STARTED_AT=$(cfg_get STARTED_AT)
+            calculate_deadline
+            [ "$(cfg_get DEADLINE_UPTIME)" = "$DEADLINE_UPTIME" ] || fail ALREADY_ACTIVE "a different deadline is already active"
+        fi
         emit STATE ACTIVE; emit EXPERIMENTAL 1; emit MESSAGE "configuration already applied; verify hotspot client connectivity"; return 0
     fi
-    lock_state || fail BUSY "another engine operation is in progress"
+    lock_state || fail ROOT_BUSY "another engine operation is in progress"
     trap 'unlock_state' EXIT
     locked_state=$(cfg_get STATE 2>/dev/null)
     [ "$locked_state" != ACTIVE ] || fail ALREADY_ACTIVE "configuration became active before lock acquisition; check status"
@@ -1080,14 +1109,7 @@ start_cmd() {
     validate_start_inputs
     preflight_conflicts
     STARTED_AT=$(now_epoch)
-    if [ -n "$REQUESTED_DEADLINE" ]; then
-        [ "$REQUESTED_DEADLINE" -gt "$STARTED_AT" ] 2>/dev/null || fail DEADLINE_EXPIRED "HARD_DEADLINE_UPTIME must be in the future"
-        [ "$REQUESTED_DEADLINE" -le $((STARTED_AT + 28800)) ] 2>/dev/null || fail DEADLINE_TOO_FAR "HARD_DEADLINE_UPTIME exceeds the maximum runtime window"
-        DEADLINE_UPTIME=$((STARTED_AT + MAX_RUNTIME_SECONDS))
-        [ "$REQUESTED_DEADLINE" -lt "$DEADLINE_UPTIME" ] && DEADLINE_UPTIME=$REQUESTED_DEADLINE
-    else
-        DEADLINE_UPTIME=$((STARTED_AT + MAX_RUNTIME_SECONDS))
-    fi
+    calculate_deadline
     : >"$(manifest_file)" 2>/dev/null || fail STATE_WRITE_FAILED "cannot create protected change manifest"
     chmod 600 -- "$(manifest_file)" 2>/dev/null || fail STATE_WRITE_FAILED "cannot protect change manifest"
     write_config PREPARING
@@ -1157,6 +1179,9 @@ heartbeat_cmd() {
     [ "$#" = 1 ] || fail INVALID_ARGUMENTS "heartbeat STATE_DIR"
     validate_state_dir "$1"; STATE_DIR=$1
     [ "$(cfg_get STATE 2>/dev/null)" = ACTIVE ] || fail NOT_ACTIVE "engine is not active"
+    if [ -f "$(recovery_file)" ] || [ -f "$(phone_recovery_file)" ] || ! base_journal_present; then
+        fail RECOVERY_REQUIRED "session requires cleanup before renewing the lease"
+    fi
     write_heartbeat || fail STATE_WRITE_FAILED "cannot update lease heartbeat"
     emit STATE ACTIVE
     emit HEARTBEAT "$(cat "$STATE_DIR/$HEARTBEAT_NAME" 2>/dev/null)"
@@ -1166,7 +1191,7 @@ stop_cmd() {
     [ "$#" = 1 ] || fail INVALID_ARGUMENTS "stop STATE_DIR"
     validate_state_dir "$1"; STATE_DIR=$1
     [ -d "$STATE_DIR" ] || { emit STATE IDLE; return 0; }
-    lock_state || fail BUSY "another engine operation is in progress"
+    lock_state || fail ROOT_BUSY "another engine operation is in progress"
     trap 'unlock_state' EXIT
     base_state=$(cfg_get STATE 2>/dev/null)
     if { [ "$base_state" = ACTIVE ] && ! base_journal_present; } ||

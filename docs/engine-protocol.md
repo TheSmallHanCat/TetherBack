@@ -32,7 +32,7 @@ A successful `start`, `status`, `heartbeat` or `stop` reports `STATE=ACTIVE` or 
 
 ## Boot guard
 
-The APK prefixes mutation commands with `urt-boot-state.sh reconcile STATE_DIR` and status, health, diagnostic and heartbeat queries with `urt-boot-state.sh check STATE_DIR`. Base, phone and upstream state record the kernel `BOOT_ID`. When the runtime belongs to a previous boot, `reconcile` archives the complete runtime directory to a protected location and creates an empty one; old network, sysctl and PID records are never replayed. `check` reports `PREVIOUS_BOOT_STATE` without archiving. Direct command-line callers must run this guard before acting on persisted state.
+The APK prefixes mutation commands with `urt-boot-state.sh reconcile STATE_DIR` and status, health, diagnostic and heartbeat queries with `urt-boot-state.sh check STATE_DIR`. Base, phone and upstream state record the kernel `BOOT_ID`. When the runtime belongs to a previous boot, `reconcile` archives the complete runtime directory to a protected location and creates an empty one. Old network, sysctl and PID records are never replayed. `check` reports `PREVIOUS_BOOT_STATE` without archiving, except when the only remaining record is an idle upstream. `reconcile` still archives that record before the next mutation. Direct command-line callers must run this guard before acting on persisted state.
 
 ## Probe and preconditions
 
@@ -52,7 +52,7 @@ Every inverse operation is written to a protected manifest before the correspond
 
 ### Locking
 
-Mutations, the watchdog and phone operations are serialized by a kernel `flock` on `STATE_DIR/lock.flock`, which is released automatically when the owning process exits.
+Mutations, the watchdog and phone operations are serialized by a kernel `flock` on `STATE_DIR/lock.flock`, which is released automatically when the owning process exits. A competing mutation returns `ROOT_BUSY`.
 
 ### Lease and watchdog
 
@@ -60,7 +60,7 @@ Before the first network write, `start` creates the `PREPARING` state, an empty 
 
 `MAX_RUNTIME_SECONDS` accepts 60–28800 and defaults to 1800. Timestamps use `/proc/uptime` (CLOCK_BOOTTIME, including suspend) and are recorded as `CLOCK=uptime`. The APK offers 1800, 7200 and 28800 seconds and also sends its original session deadline as `HARD_DEADLINE_UPTIME`. After preflight, the engine rejects an expired deadline or one beyond now + 28800 and stores `DEADLINE_UPTIME=min(STARTED_AT + MAX_RUNTIME_SECONDS, HARD_DEADLINE_UPTIME)`. Reconnection never extends the session.
 
-The APK calls `heartbeat` every 10 seconds. `watch` checks every five seconds and starts cleanup when the heartbeat is older than 60 seconds or the deadline is reached. While the USB link is missing, the terminal unreachable route and firewall isolation remain in place until cleanup. Repeating an identical start is idempotent; a conflicting deadline is refused, and an active phone transaction must be stopped before a new base start. `stop` is idempotent after cleanup.
+The APK calls `heartbeat` every 10 seconds. Renewal requires a nonempty base manifest and no base or phone recovery markers. `watch` checks every five seconds and starts cleanup when the heartbeat is older than 60 seconds or the deadline is reached. While the USB link is missing, the terminal unreachable route and firewall isolation remain in place until cleanup. A repeated start with a hard deadline compares the effective deadline calculated from the original `STARTED_AT`. A conflicting deadline is refused, and an active phone transaction must be stopped before a new base start. `stop` is idempotent after cleanup.
 
 ## Phone VPN transaction
 
@@ -78,11 +78,15 @@ Phone state is stored in `phone.config`, `phone.manifest` and `phone-recovery`. 
 
 `urt-upstream.sh` creates a dedicated veth pair, routes it through the real USB gateway and starts the helper in `upstream-agent/` through `app_process`. The helper registers the link with the system as an Ethernet network with Internet capability, which the VPN then uses as its underlying network. The veth subnet is chosen from `172.29.253.0/30`, `172.29.254.0/30`, `172.30.253.0/30` and `172.30.254.0/30`, skipping any candidate that overlaps an existing address or route. Upstream state lives in `STATE_DIR/upstream` and is reported as `UPSTREAM_STATE=ACTIVE|IDLE|RECOVERY_REQUIRED`. Policy rules are removed only when exactly one rule at the reserved priority matches the recorded selector. The base `stop`, `status`, `health` and `diagnose` commands invoke the corresponding upstream command, so a single base `stop` removes all components.
 
+The upstream creates a USB `clsact` qdisc if needed. When the phone shares it, both cleanup paths check for remaining filters before removing it on the original USB interface. A pre-existing qdisc is preserved. A failed route or USB address query during cleanup leaves `UPSTREAM_STATE=RECOVERY_REQUIRED` so `stop` can retry.
+
 ## Health check
 
 `urt-health.sh` never installs, removes or repairs network objects. It verifies interfaces and addresses, forwarding, exact routes and rules, firewall rules and hooks (`-C`), watchdog identity and heartbeat age. In phone mode it also checks the TUN address, sysctls, table and rule, and the INPUT, FORWARD, SNAT and raw NOTRACK rules. A healthy result is `STATE=ACTIVE` and `HEALTH=CONFIG_INTACT`, together with an explicit note that Internet reachability has not been verified. Missing configuration, a temporarily absent interface, query errors and unfinished cleanup are reported separately through `FAILED_CHECK` and error fields.
 
-The service keeps `RECONNECTING`/`RECOVERING` while checks are unresolved and repairs only after fresh preconditions are met: at most three attempts per rolling ten minutes, with 5/15/30-second backoff and up to two minutes of waiting for interfaces. Every repair closes the TUN interface and completes the owned root cleanup before restarting; a failed cleanup ends automatic retries. The phone-mode DNS probe is diagnostic only and never triggers a repair. `ROOT_BUSY` from `status` indicates contention and does not trigger a repair either.
+USB `NO-CARRIER` or `state DOWN` takes precedence over the administrative `UP` flag. The service verifies the base configuration before attempting an upstream-only repair, even if the upstream watchdog has already stopped. Upstream checks cover both policy rules, both routing tables, USB and veth addresses, firewall rules and hooks, and the TC redirect. A failed network query returns `HEALTH_QUERY_FAILED`. A missing upstream object returns `INTEGRITY_LOST`.
+
+The service keeps `RECONNECTING`/`RECOVERING` while checks are unresolved and allows at most three attempts per rolling ten minutes, with 5/15/30-second backoff and up to two minutes of waiting for interfaces. A full repair closes the TUN interface and completes the owned root cleanup before restarting. An upstream-only repair keeps the TUN running and updates its underlying network. A failed cleanup ends automatic retries. The phone-mode DNS probe is diagnostic only and never triggers a repair. `ROOT_BUSY` from `status` indicates contention and does not trigger a repair either.
 
 ## Diagnostics
 

@@ -116,6 +116,7 @@ if [ "$kind" = "ip" ]; then
         *" rule del "*" 13010 "*) remove rule-return; exit 0 ;;
         *" rule add "*" 13020 "*) add phone-rule; exit 0 ;;
         *" rule del "*" 13020 "*) remove phone-rule; exit 0 ;;
+        *" link show dev rndis0 "*) echo "${FAKE_USB_INDEX:-7}: rndis0: <UP>"; exit 0 ;;
         *" link show dev "*) exit 0 ;;
     esac
     exit 0
@@ -406,6 +407,38 @@ class TestEngine:
         assert "USB_LINK_STATES=rndis0:DOWN" in probe.stdout
         assert "HOTSPOT_LINK_STATE=UP" in probe.stdout
 
+    @pytest.mark.parametrize("link, expected", [
+        ("<NO-CARRIER,BROADCAST,UP> mtu 1500", "DOWN"),
+        ("<BROADCAST,UP> mtu 1500 state DOWN", "DOWN"),
+        ("<BROADCAST,UP> mtu 1500 state UNKNOWN", "UP"),
+        ("<UP> mtu 1500", "UP"),
+    ])
+    def test_usb_carrier_probe_and_start(self, link, expected):
+        definitions = SCRIPT.read_text(encoding="utf-8").split("\nresolve_script\ncommand=", 1)[0]
+        harness = self.tmp / "links.sh"
+        harness.write_bytes((definitions + r'''
+detect_environment
+detect_environment() { :; }
+URT_TEST_MODE=0
+run_ip() {
+    case "$5" in
+        rndis0) echo "7: rndis0: $USB_LINK" ;;
+        wlan2) echo "8: wlan2: <NO-CARRIER,UP> mtu 1500 state DOWN" ;;
+    esac
+}
+probe_cmd
+USB_IF=$1; REQUESTED_HOTSPOT_IF=$2; PHONE_IP=$3; PC_GATEWAY=$4; DNS_IP=$5
+validate_start_inputs
+''').encode("utf-8"))
+        result = subprocess.run([SHELL, unix_path(harness), *self.base_args()[2:]],
+                                env=dict(self.base_env, USB_LINK=link), text=True, capture_output=True, timeout=15)
+        assert f"USB_LINK_STATES=rndis0:{expected}" in result.stdout
+        assert "HOTSPOT_LINK_STATE=UP" in result.stdout
+        if expected == "DOWN":
+            assert result.returncode != 0 and "ERROR_CODE=USB_LINK_NOT_READY" in result.stdout
+        else:
+            assert result.returncode == 0, result.stdout + result.stderr
+
     def test_table_and_chain_conflicts_are_rejected_before_manifest(self):
         result = self.run("start", self.state, "rndis0", "wlan2", "192.168.137.2", "192.168.137.1", "192.168.137.1", FAKE_ROUTE_CONFLICT="1")
         assert result.returncode != 0
@@ -563,6 +596,51 @@ class TestEngine:
         assert " -F " not in calls
         assert " -X FORWARD" not in calls
 
+    def test_capped_deadline_retry_uses_original_start(self):
+        args = (*self.base_args(), "3600", "5000")
+        first = self.run(*args)
+        assert first.returncode == 0, first.stdout + first.stderr
+        config = (self.state / "config").read_bytes()
+        assert b"DEADLINE_UPTIME=4600" in config
+        retry = self.run(*args, URT_TEST_NOW="1100")
+        assert retry.returncode == 0, retry.stdout + retry.stderr
+        different = self.run(*self.base_args(), "3600", "4500", URT_TEST_NOW="1100")
+        assert different.returncode != 0 and "ERROR_CODE=ALREADY_ACTIVE" in different.stdout
+        assert (self.state / "config").read_bytes() == config
+        assert (self.state / "heartbeat").read_text().strip() == "1000"
+
+    @pytest.mark.parametrize("problem", ["recovery-required", "phone-recovery", "missing", "empty"])
+    def test_heartbeat_refuses_recovery(self, problem):
+        (self.state / "config").write_bytes(b"STATE=ACTIVE\n")
+        (self.state / "heartbeat").write_bytes(b"900\n")
+        if problem != "missing":
+            (self.state / "manifest").write_bytes(b"" if problem == "empty" else b"owned\n")
+        if problem in ("recovery-required", "phone-recovery"):
+            (self.state / problem).touch()
+        result = self.run("heartbeat", self.state)
+        assert result.returncode != 0 and "ERROR_CODE=RECOVERY_REQUIRED" in result.stdout
+        assert (self.state / "heartbeat").read_bytes() == b"900\n"
+
+    def test_heartbeat_renews_active_session_with_manifest(self):
+        (self.state / "config").write_bytes(b"STATE=ACTIVE\n")
+        (self.state / "manifest").write_bytes(b"owned\n")
+        (self.state / "heartbeat").write_bytes(b"990\n")
+        result = self.run("heartbeat", self.state)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (self.state / "heartbeat").read_text().strip() == "1000"
+
+    def test_lock_contention_reports_root_busy(self):
+        flock = self.bin / "flock"
+        flock.write_bytes(b"#!/bin/sh\nexit 1\n")
+        flock.chmod(0o755)
+        self.base_env["PATH"] = str(self.bin) + os.pathsep + self.base_env["PATH"]
+        for args in (self.base_args(), ("stop", self.state), ("phone-stop", self.state),
+                     ("phone-start", self.state, "192.168.60.2")):
+            if args[0] == "phone-start":
+                (self.state / "config").write_bytes(b"STATE=ACTIVE\n")
+            result = self.run(*args)
+            assert result.returncode != 0 and "ERROR_CODE=ROOT_BUSY" in result.stdout, result.stdout
+
     def test_start_runtime_deadline_is_optional_bounded_and_not_refreshed(self):
         result = self.run(*self.base_args(), "3600")
         assert result.returncode == 0, result.stdout + result.stderr
@@ -634,6 +712,30 @@ class TestEngine:
         assert "tc-filter|" not in db_after
         assert "tc-qdisc" not in db_after
         assert "route-default" in db_after
+
+    @pytest.mark.parametrize("created, current_index, keep", [(True, 7, False), (True, 8, True), (False, 7, True)])
+    def test_phone_tc_releases_shared_upstream_clsact_only_on_original_usb(self, created, current_index, keep):
+        upstream = self.state / "upstream"
+        upstream.mkdir()
+        (upstream / "state").write_bytes(
+            b"UPSTREAM_STATE=ACTIVE\nUSB_IF=rndis0\nUSB_INDEX=7\n" + (b"CLSACT_CREATED=1\n" if created else b""))
+        self.db.write_bytes(b"tc-qdisc\n")
+        definitions = SCRIPT.read_text(encoding="utf-8").split("\nresolve_script\ncommand=", 1)[0]
+        harness = self.tmp / "shared-clsact.sh"
+        harness.write_bytes((definitions + r'''
+STATE_DIR=$1; BASE_USB_IF=rndis0; TUN_IF=tun0; PHONE_RETURN_IP=192.168.137.3
+MANIFEST_OVERRIDE=$PHONE_MANIFEST_NAME
+phone_tc_preflight
+phone_apply_tc || exit 2
+rollback_manifest || exit 3
+''').encode("utf-8"))
+        result = subprocess.run([SHELL, unix_path(harness), self.state_arg],
+                                env=dict(self.base_env, FAKE_USB_INDEX=str(current_index)),
+                                text=True, capture_output=True, timeout=20)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert ("tc-qdisc" in self.db.read_text()) == keep
+        assert "tc-filter|" not in self.db.read_text()
+        assert "tc qdisc add" not in self.log.read_text()
 
     def test_phone_tc_selects_free_address_and_preserves_shared_filters(self):
         self.start_base()

@@ -163,9 +163,21 @@ read_boot_fields() {
     done
 }
 
+# A stopped upstream alone needs no warning. Reconcile still archives its ID
+# before a new base session can write a different boot ID.
+idle_upstream_only() {
+    [ -f "$RUNTIME/upstream/state" ] || return 1
+    for record in config phone.config manifest phone.manifest recovery-required phone-recovery; do
+        [ ! -e "$RUNTIME/$record" ] || return 1
+    done
+    [ "$(awk -F= '$1 == "UPSTREAM_STATE" { print $0 }' "$RUNTIME/upstream/state")" = "UPSTREAM_STATE=IDLE" ]
+}
+
 read_boot_fields "$RUNTIME/config"
 read_boot_fields "$RUNTIME/phone.config"
-read_boot_fields "$RUNTIME/upstream/state"
+if [ "$ACTION" = reconcile ] || ! idle_upstream_only; then
+    read_boot_fields "$RUNTIME/upstream/state"
+fi
 
 if [ "$BOOT_FIELD_COUNT" = 0 ]; then
     emit BOOT_RECOVERY NONE

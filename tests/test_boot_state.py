@@ -33,10 +33,11 @@ def run_guard(runtime: Path, action: str, **extra):
     )
 
 
-def write_runtime(tmp_path: Path, config: str, phone: str = "", upstream: str = "") -> Path:
+def write_runtime(tmp_path: Path, config: str = "", phone: str = "", upstream: str = "") -> Path:
     runtime = tmp_path / "runtime"
     runtime.mkdir()
-    (runtime / "config").write_text(config, encoding="utf-8")
+    if config:
+        (runtime / "config").write_text(config, encoding="utf-8")
     if phone:
         (runtime / "phone.config").write_text(phone, encoding="utf-8")
     if upstream:
@@ -104,6 +105,61 @@ def test_check_is_read_only_and_reports_old_boot(tmp_path):
     assert "BOOT_RECOVERY=PREVIOUS_BOOT" in result.stdout
     assert (runtime / "config").read_bytes() == before
     assert not (tmp_path / "runtime-boot-archives").exists()
+
+
+def old_upstream(state):
+    return f"UPSTREAM_STATE={state}\nBOOT_ID=22222222-2222-4222-8222-222222222222\n"
+
+
+def test_idle_upstream_alone_is_silent_until_reconcile(tmp_path):
+    runtime = write_runtime(tmp_path, upstream=old_upstream("IDLE"))
+    state = runtime / "upstream" / "state"
+    before = state.read_bytes()
+
+    result = run_guard(runtime, "check")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "BOOT_RECOVERY=NONE" in result.stdout
+    assert state.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [runtime]
+
+    result = run_guard(runtime, "reconcile")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "BOOT_RECOVERY=ARCHIVED" in result.stdout
+    archive, = (tmp_path / "runtime-boot-archives").glob("*/runtime/upstream/state")
+    assert archive.read_bytes() == before
+    assert list(runtime.iterdir()) == []
+
+    (runtime / "config").write_text("BOOT_ID=11111111-1111-4111-8111-111111111111\n", encoding="utf-8")
+    assert run_guard(runtime, "check").returncode == 0
+
+
+@pytest.mark.parametrize("state", ["ACTIVE", "PREPARING", "RECOVERY_REQUIRED"])
+def test_unfinished_upstream_reports_old_boot(tmp_path, state):
+    runtime = write_runtime(tmp_path, upstream=old_upstream(state))
+    result = run_guard(runtime, "check")
+    assert result.returncode != 0
+    assert "ERROR_CODE=PREVIOUS_BOOT_STATE" in result.stdout
+
+
+@pytest.mark.parametrize("record", [
+    "config", "phone.config", "manifest", "phone.manifest", "recovery-required", "phone-recovery",
+])
+def test_idle_upstream_keeps_boot_guard_for_pending_records_without_id(tmp_path, record):
+    runtime = write_runtime(tmp_path, upstream=old_upstream("IDLE"))
+    (runtime / record).write_text("STATE=PREPARING\n", encoding="utf-8")
+    result = run_guard(runtime, "check")
+    assert result.returncode != 0
+    assert "ERROR_CODE=PREVIOUS_BOOT_STATE" in result.stdout
+    assert "BOOT_RECOVERY=ARCHIVED" in run_guard(runtime, "reconcile").stdout
+
+
+def test_idle_upstream_does_not_mask_conflicting_base_id(tmp_path):
+    runtime = write_runtime(tmp_path, "BOOT_ID=11111111-1111-4111-8111-111111111111\n",
+                            upstream=old_upstream("IDLE"))
+    for action in ("check", "reconcile"):
+        result = run_guard(runtime, action)
+        assert result.returncode != 0
+        assert "ERROR_CODE=CONFLICTING_BOOT_IDS" in result.stdout
 
 
 def test_missing_runtime_is_noop(tmp_path):

@@ -32,14 +32,17 @@ case " $* " in
     iface=$(printf '%s\n' "$*" | sed 's/.*show dev //'); has_if "$iface" || exit 1
     echo "$(awk -F= -v k="$iface" '$1==k{print $2}' "$IFINDEX_FILE"): $iface: <UP>"; exit 0 ;;
   *" -o link show "*)
+    [ "${LINK_QUERY_FAIL:-0}" = 0 ] || exit 124
     while IFS='=' read -r iface index; do echo "$index: $iface: <UP>"; done <"$IFINDEX_FILE"; exit 0 ;;
-  *" -4 -o addr show "*)
-    echo '5: rndis0 inet 192.168.137.2/24'; cat "$addr" 2>/dev/null; exit 0 ;;
+  *" -4 -o addr show "*|*" -4 addr show dev "*)
+    [ "${ADDR_QUERY_FAIL:-0}" = 0 ] || exit 124
+    echo '5: rndis0 inet 192.168.137.2/24 scope global rndis0'
+    cat "$addr"; exit 0 ;;
   *" -4 neigh show "*) echo '192.168.137.1 lladdr 02:00:00:00:00:01 REACHABLE'; exit 0 ;;
-  *" -4 addr show dev "*)
-    iface=$(printf '%s\n' "$*" | sed 's/.*show dev //'); [ "$iface" = rndis0 ] && { echo '5: rndis0 inet 192.168.137.2/24'; cat "$addr" 2>/dev/null; }; exit 0 ;;
   *" -4 route show table all "*) cat "$routes" 2>/dev/null; exit 0 ;;
-  *" -4 route show table "*) table=$(printf '%s\n' "$*" | sed 's/.*table //'); grep "^$table " "$routes" 2>/dev/null | cut -d' ' -f2-; exit 0 ;;
+  *" -4 route show table "*)
+    [ "$5" != "${ROUTE_QUERY_FAIL_TABLE:-}" ] || exit 124
+    grep "^$5 " "$routes" | cut -d' ' -f2- | sed 's#/32 # #'; exit 0 ;;
   *" -4 rule show pref "*)
     [ "$5" != "${RULE_QUERY_FAIL_PREF:-}" ] || exit 4
     awk -F '[|]' -v p="$5" '$2 == p {
@@ -55,15 +58,23 @@ case " $* " in
     printf 'urtup0=102\nurtpeer0=101\n' >>"$IFLINK_FILE"; exit 0 ;;
   *" link set "*) [ "${FAIL_ALIAS:-0}" = 1 ] && case "$*" in *" alias "*) exit 23 ;; esac; exit 0 ;;
   *" link del urtup0 "*)
-    sed -i '/^urtup0=/d;/^urtpeer0=/d' "$IFINDEX_FILE" "$IFLINK_FILE"; exit 0 ;;
+    sed -i '/^urtup0=/d;/^urtpeer0=/d' "$IFINDEX_FILE" "$IFLINK_FILE"
+    sed -i '/ urtup0 /d;/ urtpeer0 /d' "$addr"; exit 0 ;;
   *" address add "*)
-    printf '%s\n' "$*" | sed 's/.*address add //' >>"$addr"; exit 0 ;;
+    printf '5: %s inet %s scope global %s\n' "$5" "$3" "$5" >>"$addr"; exit 0 ;;
   *" address del "*)
-    target=$(printf '%s\n' "$*" | sed 's/.*address del //'); dev=$(printf '%s\n' "$target" | sed 's/.* dev //'); ip=$(printf '%s\n' "$target" | sed "s/ dev.*//"); awk -v d="$dev" -v i="$ip" 'index($0,d)==0 || index($0,i)==0' "$addr" >"$addr.tmp"; mv "$addr.tmp" "$addr"; exit 0 ;;
-  *" route add "*)
-    table=$(printf '%s\n' "$*" | sed -n 's/.*route add table \([^ ]*\).*/\1/p'); rest=$(printf '%s\n' "$*" | sed 's/.*route add table [^ ]* //'); printf '%s %s\n' "$table" "$rest" >>"$routes"; exit 0 ;;
-  *" route del "*)
-    table=$(printf '%s\n' "$*" | sed -n 's/.*route del \([^ ]*\).*table \([^ ]*\).*/\2/p'); [ -n "$table" ] && grep -v "^$table " "$routes" >"$routes.tmp" || true; [ -n "$table" ] && mv "$routes.tmp" "$routes"; exit 0 ;;
+    awk -v dev="$5" -v ip="$3" '$2!=dev || $4!=ip' "$addr" >"$addr.tmp"; mv "$addr.tmp" "$addr"; exit 0 ;;
+  *" route add "*|*" route del "*)
+    op=$3; shift 3
+    if [ "$1" = unreachable ]; then entry="$4 unreachable default metric $6"
+    else table=$2; shift 2; entry="$table $*"; fi
+    if [ "$op" = add ]; then printf '%s\n' "$entry" >>"$routes"
+    else
+      grep -Fqx "$entry" "$routes" || exit 2
+      grep -Fvx "$entry" "$routes" >"$routes.tmp" || true
+      mv "$routes.tmp" "$routes"
+    fi
+    exit 0 ;;
   *" rule add pref "*) pref=$(printf '%s\n' "$*" | sed -n 's/.*rule add pref \([^ ]*\).*/\1/p'); printf '|%s|%s\n' "$pref" "$*" >>"$rules"; exit 0 ;;
   *" rule del pref "*)
     pref=$5; shift 5
@@ -97,7 +108,8 @@ case "$op" in
   -S) known_chain "$table" "$chain" || { printf 'iptables: No chain/target/match by that name.\n' >&2; exit 1; }; echo "-N $chain"; grep -F "^$table|$chain|" "$rules" 2>/dev/null | cut -d'|' -f3-; exit 0;;
   -N) known_chain "$table" "$chain" && exit 1; printf '%s|%s\n' "$table" "$chain" >>"$chains"; exit 0;;
   -A|-I) [ "$op" = -I ] && rest=$(printf '%s\n' "$rest" | sed 's/^[0-9][0-9]* //'); printf '%s|%s|%s\n' "$table" "$chain" "$rest" >>"$rules"; exit 0;;
-  -C) grep -Fqx "$table|$chain|$rest" "$rules" 2>/dev/null && exit 0; exit 1;;
+  -C) [ "${CHECK_QUERY_FAIL:-0}" = 0 ] || exit 4
+      grep -Fqx "$table|$chain|$rest" "$rules" 2>/dev/null && exit 0; exit 1;;
   -D) grep -Fvx "$table|$chain|$rest" "$rules" >"$rules.tmp" || true; mv "$rules.tmp" "$rules"; exit 0;;
   -X) grep -Fvx "$table|$chain" "$chains" >"$chains.tmp" || true; mv "$chains.tmp" "$chains"; grep -Fv "^$table|$chain|" "$rules" >"$rules.tmp" || true; mv "$rules.tmp" "$rules"; exit 0;;
 esac
@@ -123,8 +135,13 @@ show() {
   echo " action order 1: mirred (Ingress Redirect to device $target) stolen"
 }
 case " $* " in
-  *" qdisc show dev rndis0 "*) echo 'qdisc clsact 8001: dev rndis0'; exit 0 ;;
-  *"filter show dev rndis0 ingress pref 17862"*) show; exit 0 ;;
+  *" qdisc show dev rndis0 "*)
+    if [ -f "$state.clsact" ]; then echo 'qdisc clsact 8001: dev rndis0'; fi; exit 0 ;;
+  *" qdisc add dev rndis0 clsact "*) [ ! -f "$state.clsact" ] || exit 2; : >"$state.clsact"; exit 0 ;;
+  *" qdisc del dev rndis0 clsact "*) rm "$state.clsact"; exit $? ;;
+  *"filter show dev rndis0 ingress pref 17862"*)
+    [ "${TC_QUERY_FAIL:-0}" = 0 ] || exit 124; show; exit 0 ;;
+  *"filter show dev rndis0 ingress "*) [ "${SHARED_TC:-0}" = 0 ] || echo 'filter protocol ip pref 17861 u32'; exit 0 ;;
   *"filter add dev rndis0"*) dst=$(printf '%s\n' "$*" | sed -n 's/.*match ip dst \([^ ]*\).*/\1/p' | cut -d/ -f1); hex=$(printf '%s\n' "$dst" | awk -F. '{printf "%02x%02x%02x%02x",$1,$2,$3,$4}'); printf '800::862|%s|urtup0\n' "$hex" >"$state"; exit 0 ;;
   *"filter del dev rndis0"*) rm -f "$state"; : >"$state"; exit 0 ;;
 esac
@@ -165,6 +182,7 @@ def env(tmp_path):
     iptables_chains = tmp_path / "iptables.chains"
     iptables_rules = tmp_path / "iptables.rules"
     tc_state = tmp_path / "tc.state"
+    (tmp_path / "tc.state.clsact").touch()
     for state_file in (ip_addr, ip_routes, ip_rules, iptables_chains, iptables_rules, tc_state):
         state_file.write_text("", encoding="utf-8")
     ifindex.write_text("rndis0=5\n", encoding="utf-8")
@@ -255,9 +273,161 @@ def test_start_status_health_and_tc_state_are_real(env):
     assert "UPSTREAM_STATE=ACTIVE" in health.stdout
     assert "UPSTREAM_HANDLE=2480055498752" in health.stdout
     assert "filter add dev rndis0 ingress protocol ip pref 17862 handle ::862" in log.read_text(encoding="utf-8")
-    run("stop")
+    stopped = run("stop")
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
     assert (base / "upstream" / "tc.hash").read_text(encoding="utf-8").strip() == "800:"
     assert (base.parent / "tc.state").read_text(encoding="utf-8") == ""
+    assert (base.parent / "tc.state.clsact").exists()
+    assert not (base.parent / "ip.addr").read_text()
+    assert not (base.parent / "ip.routes").read_text()
+
+
+def test_health_detects_lost_upstream_paths_and_query_errors(env):
+    base, jar, _, run = env
+    started = run("start", jar)
+    assert started.returncode == 0, started.stdout + started.stderr
+    for name, selector, check in [
+        ("ip.rules", "|13025|", "RETURN_POLICY"),
+        ("ip.rules", "|12995|", "ROOT_POLICY"),
+        ("iptables.rules", "filter|FORWARD|", "FORWARD_HOOK"),
+        ("iptables.rules", "filter|URT_UP_INPUT|", "INPUT_RULE"),
+        ("ip.routes", "17863 default via", "VETH_DEFAULT_ROUTE"),
+        ("ip.routes", "17862 unreachable", "USB_GUARD"),
+        ("ip.addr", "rndis0 inet 192.168.137.3/32", "USB_RETURN_ADDRESS"),
+        ("ip.addr", "urtpeer0 inet", "PEER_ADDRESS"),
+    ]:
+        path = base.parent / name
+        original = path.read_text()
+        assert selector in original
+        path.write_text("".join(row for row in original.splitlines(keepends=True) if selector not in row))
+        health = run("health")
+        assert health.returncode != 0, (selector, health.stdout)
+        assert "ERROR_CODE=INTEGRITY_LOST" in health.stdout
+        assert f"FAILED_CHECK={check}" in health.stdout, health.stdout
+        path.write_text(original)
+    for changes, check in [
+        ({"ROUTE_QUERY_FAIL_TABLE": "17862"}, "ROUTE_QUERY"),
+        ({"TC_QUERY_FAIL": "1"}, "TC_QUERY"),
+        ({"CHECK_QUERY_FAIL": "1"}, "RAW_HOOK"),
+        ({"RULE_QUERY_FAIL_PREF": "13025"}, "POLICY_QUERY"),
+    ]:
+        health = run("health", **changes)
+        assert health.returncode != 0, health.stdout
+        assert "ERROR_CODE=HEALTH_QUERY_FAILED" in health.stdout, health.stdout
+        assert f"FAILED_CHECK={check}" in health.stdout, health.stdout
+    assert "UPSTREAM_HEALTH=CONFIG_INTACT" in run("health").stdout
+
+
+def test_route_and_address_query_failures_keep_upstream_cleanup_retryable(env):
+    base, jar, _, run = env
+    assert run("start", jar).returncode == 0
+    stopped = run("stop", ROUTE_QUERY_FAIL_TABLE="17862")
+    assert stopped.returncode != 0, stopped.stdout
+    assert "ERROR_CODE=RECOVERY_REQUIRED" in stopped.stdout
+    assert "17862 unreachable default metric 42762" in (base.parent / "ip.routes").read_text()
+    stopped = run("stop", ADDR_QUERY_FAIL="1")
+    assert stopped.returncode != 0, stopped.stdout
+    assert "ERROR_CODE=RECOVERY_REQUIRED" in stopped.stdout
+    assert not (base.parent / "ip.routes").read_text()
+    assert "192.168.137.3/32" in (base.parent / "ip.addr").read_text()
+    assert "UPSTREAM_STATE=RECOVERY_REQUIRED" in run("status").stdout
+    assert "UPSTREAM_STATE=IDLE" in run("stop").stdout
+    assert not (base.parent / "ip.addr").read_text()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_upstream_creates_missing_clsact_and_respects_other_filters(env, shared):
+    base, jar, _, run = env
+    clsact = base.parent / "tc.state.clsact"
+    clsact.unlink()
+    started = run("start", jar)
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert clsact.exists()
+    stopped = run("stop", SHARED_TC="1" if shared else "0")
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+    assert clsact.exists() == shared
+
+
+def test_unreadable_usb_index_requires_cleanup_retry(env):
+    base, jar, log, run = env
+    clsact = base.parent / "tc.state.clsact"
+    clsact.unlink()
+    assert run("start", jar).returncode == 0
+    # sysfs cannot confirm the USB identity, but the device still exists.
+    unreadable = unix(base.parent / "unreadable-index")
+    for link_error in ("0", "1"):
+        stopped = run("stop", URT_TEST_IFINDEX_FILE=unreadable, LINK_QUERY_FAIL=link_error)
+        assert stopped.returncode != 0, stopped.stdout
+        assert "ERROR_CODE=RECOVERY_REQUIRED" in stopped.stdout, stopped.stdout
+        assert "UPSTREAM_STATE=RECOVERY_REQUIRED" in run("status").stdout
+        assert "192.168.137.3/32" in (base.parent / "ip.addr").read_text()
+        assert (base.parent / "tc.state").read_text()
+        assert clsact.exists()
+    assert "tc filter del" not in log.read_text()
+    assert "UPSTREAM_STATE=IDLE" in run("stop").stdout
+    assert not clsact.exists()
+    assert not (base.parent / "ip.addr").read_text()
+    assert not (base.parent / "tc.state").read_text()
+
+
+@pytest.mark.parametrize("index, links, expected", [
+    ("", "1: lo: <UP>\n7: rndis01: <UP>", 0),
+    ("6", "6: rndis0: <UP>", 0),
+    ("", "5: rndis0@usb0: <UP>", 1),
+])
+def test_cleanup_skips_only_confirmed_missing_or_replaced_usb(tmp_path, index, links, expected):
+    source = SCRIPT.read_text(encoding="utf-8")
+    helpers = source[source.index("usb_identity() {"):source.index("stop_helper() {")]
+    (tmp_path / "tc.dst.hex").write_bytes(b"c0a88903\n")
+    harness = helpers + r'''
+USB=rndis0; USB_INDEX=5; CLSACT_CREATED=1
+state_file() { echo "$STATE/$1"; }
+ifindex() { [ -n "$INDEX" ] && echo "$INDEX"; }
+ip() { [ "$*" = "-o link show" ] || { echo unexpected >&2; return 1; }; echo "$LINKS"; }
+tc() { echo unexpected >&2; return 1; }
+clear_tc; echo "$?"
+clear_usb_address; echo "$?"
+clear_clsact; echo "$?"
+'''
+    result = subprocess.run([SHELL, "-c", harness], capture_output=True, text=True, timeout=10,
+                            env={**os.environ, "STATE": unix(tmp_path), "INDEX": index, "LINKS": links})
+    assert result.returncode == 0 and not result.stderr, result.stderr
+    assert result.stdout.splitlines() == [str(expected)] * 3
+
+
+def test_shared_clsact_survives_upstream_repair_until_last_user_stops(env):
+    base, jar, log, run = env
+    clsact = base.parent / "tc.state.clsact"
+    clsact.unlink()
+    assert run("start", jar).returncode == 0
+    assert run("stop", SHARED_TC="1").returncode == 0
+    assert clsact.exists()
+    restarted = run("start", jar, SHARED_TC="1")
+    assert restarted.returncode == 0, restarted.stdout + restarted.stderr
+    assert "CLSACT_CREATED=1" in (base / "upstream" / "state").read_text()
+    # Phone filters disappear first when the base watchdog expires.
+    assert run("stop").returncode == 0
+    assert not clsact.exists()
+    assert "CLSACT_CREATED=1" not in (base / "upstream" / "state").read_text()
+    calls = log.read_text()
+    assert calls.count("tc qdisc add") == calls.count("tc qdisc del") == 1
+
+
+@pytest.mark.parametrize("index, started_at", [(6, 11), (5, 10)])
+def test_upstream_does_not_reclaim_clsact_from_another_usb_or_session(env, index, started_at):
+    base, jar, log, run = env
+    upstream = base / "upstream"
+    upstream.mkdir()
+    state = upstream / "state"
+    state.write_text(
+        f"UPSTREAM_STATE=IDLE\nCLSACT_CREATED=1\nUSB_IF=rndis0\nUSB_INDEX={index}\n"
+        f"BASE_STARTED_AT={started_at}\nBASE_DEADLINE=1000\n", encoding="utf-8")
+    started = run("start", jar)
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert "CLSACT_CREATED=1" not in state.read_text()
+    assert run("stop").returncode == 0
+    assert (base.parent / "tc.state.clsact").exists()
+    assert "tc qdisc del" not in log.read_text()
 
 
 def test_modified_selector_or_action_refuses_stop_and_preserves_veth(env):

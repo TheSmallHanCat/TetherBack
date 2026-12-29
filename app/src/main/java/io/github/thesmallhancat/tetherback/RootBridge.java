@@ -187,7 +187,7 @@ public final class RootBridge {
                     else if ("stop".equals(action)) valid = "IDLE".equals(state);
                     else if ("diagnose".equals(action)) valid = "IDLE".equals(state)
                             || "ACTIVE".equals(state) || "RECOVERY_REQUIRED".equals(state);
-                    else if ("status".equals(action) || "health".equals(action) || "diagnose".equals(action)) {
+                    else if ("status".equals(action) || "health".equals(action)) {
                         valid = "IDLE".equals(state) || "ACTIVE".equals(state);
                     } else valid = "ACTIVE".equals(state);
                     if (!valid) {

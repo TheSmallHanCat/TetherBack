@@ -127,7 +127,7 @@ write_state() {
 }
 load_state() {
     USB= USB_INDEX= PHONE= GATEWAY= DNS= USB_RETURN= ETH= PEER= ADDRESS=
-    VETH_GATEWAY= BASE_STARTED= BASE_DEADLINE= SESSION_TOKEN= HELPER= ETH_INDEX= PEER_INDEX=
+    VETH_GATEWAY= BASE_STARTED= BASE_DEADLINE= SESSION_TOKEN= HELPER= ETH_INDEX= PEER_INDEX= CLSACT_CREATED=0
     while IFS='=' read -r state_key state_value; do
         case "$state_key" in
             USB_IF) USB=$state_value ;; USB_INDEX) USB_INDEX=$state_value ;;
@@ -138,6 +138,7 @@ load_state() {
             BASE_STARTED_AT) BASE_STARTED=$state_value ;; BASE_DEADLINE) BASE_DEADLINE=$state_value ;;
             SESSION_TOKEN) SESSION_TOKEN=$state_value ;; HELPER_JAR) HELPER=$state_value ;;
             ETH_INDEX) ETH_INDEX=$state_value ;; PEER_INDEX) PEER_INDEX=$state_value ;;
+            CLSACT_CREATED) CLSACT_CREATED=$state_value ;;
         esac
     done <"$STATE/state"
     [ "$ETH" = urtup0 ] && [ "$PEER" = urtpeer0 ] || return 1
@@ -169,12 +170,10 @@ helper_alive() {
     [ -s "$(state_file helper.pid)" ] || return 1
     IFS='|' read -r p s <"$(state_file helper.pid)"
     start_time_matches "$p" "$s" || return 1
-    if ! (test_mode && [ "${URT_TEST_HELPER_ALIVE:-0}" = 1 ]); then
-        cmd=$(tr '\000' ' ' <"/proc/$p/cmdline" 2>/dev/null) || return 1
-        case "$cmd" in *UsbUpstreamNetworkAgent*) ;; *) return 1 ;; esac
-        tr '\000' '\n' <"/proc/$p/environ" | grep -Fqx "URT_UPSTREAM_SESSION=$SESSION_TOKEN" || return 1
-        tr '\000' '\n' <"/proc/$p/environ" | grep -Fqx "CLASSPATH=$HELPER" || return 1
-    fi
+    cmd=$(tr '\000' ' ' <"/proc/$p/cmdline" 2>/dev/null) || return 1
+    case "$cmd" in *UsbUpstreamNetworkAgent*) ;; *) return 1 ;; esac
+    tr '\000' '\n' <"/proc/$p/environ" | grep -Fqx "URT_UPSTREAM_SESSION=$SESSION_TOKEN" || return 1
+    tr '\000' '\n' <"/proc/$p/environ" | grep -Fqx "CLASSPATH=$HELPER"
 }
 agent_get() { awk -F= -v k="$1" '$1==k {print substr($0,index($0,"=")+1); exit}' "$(state_file agent.info)" 2>/dev/null; }
 agent_value() {
@@ -287,8 +286,13 @@ preflight() {
     select_return_ip || return 1
     select_veth_net || return 1
     qdisc=$(tc qdisc show dev "$USB" 2>/dev/null) || return 1
-    case "$qdisc" in *clsact*) ;; *) return 1 ;; esac
-    [ -z "$(tc filter show dev "$USB" ingress pref "$TC_PREF" 2>/dev/null)" ] || return 1
+    case "$qdisc" in
+        *clsact*)
+            filter_state=$(tc filter show dev "$USB" ingress pref "$TC_PREF") || return 1
+            [ -z "$filter_state" ] || return 1 ;;
+        *"qdisc ingress "*) return 1 ;;
+    esac
+    return 0
 }
 
 mutate() { record_before "$*"; bounded "$@"; }
@@ -298,9 +302,16 @@ mutate_tc() { mutate "$TC_CMD" "$@"; }
 mutate_sysctl() { mutate "$SYSCTL_CMD" "$@"; }
 
 create_state() {
+    CLSACT_CREATED=0
     if [ -d "$STATE" ]; then
         state=$(up_get UPSTREAM_STATE 2>/dev/null)
         [ "$state" = IDLE ] || return 1
+        # An upstream-only repair leaves the phone filter on the same qdisc.
+        if [ "$(up_get CLSACT_CREATED)" = 1 ] && [ "$(up_get USB_IF)" = "$USB" ] &&
+           [ "$(up_get USB_INDEX)" = "$USB_INDEX" ] && [ "$(up_get BASE_STARTED_AT)" = "$BASE_STARTED" ] &&
+           [ "$(up_get BASE_DEADLINE)" = "$BASE_DEADLINE" ]; then
+            case "$qdisc" in *clsact*) CLSACT_CREATED=1 ;; esac
+        fi
         for f in owner state journal error recovery base.started base.deadline usb.index eth.index peer.index helper.pid helper.log agent.info watch.pid watch.log tc.hash tc.dst.hex starter.pid; do
             [ ! -L "$(state_file "$f")" ] || return 1
             rm -f "$(state_file "$f")" || return 1
@@ -310,14 +321,13 @@ create_state() {
     fi
     printf '%s\n' "$LABEL" >"$(state_file owner)"
     chmod 600 "$(state_file owner)"
-    printf 'UPSTREAM_STATE=PREPARING\n' >"$(state_file state)"
+    printf 'UPSTREAM_STATE=PREPARING\nCLSACT_CREATED=%s\n' "$CLSACT_CREATED" >"$(state_file state)" || return 1
     printf 'BOOT_ID=%s\n' "$(boot_id)" >>"$(state_file state)"
     printf 'BASE_STARTED_AT=%s\nBASE_DEADLINE=%s\n' "$BASE_STARTED" "$BASE_DEADLINE" >>"$(state_file state)"
     SESSION_TOKEN=$(cat /proc/sys/kernel/random/uuid 2>/dev/null) || SESSION_TOKEN=$BASE_STARTED-$$-$(now_uptime)
     printf 'SESSION_TOKEN=%s\nHELPER_JAR=%s\n' "$SESSION_TOKEN" "$HELPER" >>"$(state_file state)"
     printf '%s\n' "$BASE_STARTED" >"$(state_file base.started)"
     printf '%s\n' "$BASE_DEADLINE" >"$(state_file base.deadline)"
-    printf '%s\n' "$USB_INDEX" >"$(state_file usb.index)"
     : >"$(state_file journal)"
     chmod 600 "$(state_file state)" "$(state_file journal)"
 }
@@ -366,6 +376,13 @@ setup_firewall_tc() {
     mutate_ipt -t nat -N "$NAT" && mutate_ipt -t nat -A "$NAT" -s "$ADDRESS/32" -o "$USB" -j SNAT --to-source "$USB_RETURN" && mutate_ipt -t nat -I POSTROUTING 1 -j "$NAT" || return 1
     octets=$(printf '%s\n' "$USB_RETURN" | tr '.' ' '); set -- $octets
     TC_HEX=$(printf '%02x%02x%02x%02x' "$1" "$2" "$3" "$4")
+    case "$qdisc" in
+        *clsact*) ;;
+        *)
+            mutate_tc qdisc add dev "$USB" clsact || return 1
+            CLSACT_CREATED=1
+            write_state CLSACT_CREATED 1 || return 1 ;;
+    esac
     printf '%s\n' "$TC_HEX" >"$(state_file tc.dst.hex)" || return 1
     mutate_tc filter add dev "$USB" ingress protocol ip pref "$TC_PREF" handle ::$TC_NODE u32 match ip dst "$USB_RETURN/32" action mirred ingress redirect dev "$ETH" || return 1
     tc_after=$(tc filter show dev "$USB" ingress pref "$TC_PREF") || return 1
@@ -455,18 +472,83 @@ del_exact_rule() {
     [ "$probe_status" = 0 ] || return 1
     record_before "iptables -t $table -D $chain $*"; ipt -t "$table" -D "$chain" "$@"
 }
-del_route_exact() {
-    table=$1; shift
-    route_text=$(ip -4 route show table "$table") || return 1
-    route_query=$(printf '%s ' "$@" | sed 's#/32##g; s/[[:space:]]*$//')
-    printf '%s\n' "$route_text" | grep -F -q -- "$route_query" || return 0
-    record_before "ip -4 route del table $table $*"
-    ip -4 route del table "$table" "$@"
+# Use the same table snapshot and selectors for health checks and cleanup.
+owned_routes() {
+    local listing
+    listing=$(ip -4 route show table "$1") || return 1
+    printf '%s\n' "$listing" | awk -v gw="$2" -v dev="$3" -v src="$4" -v guard="$5" '
+        {
+            dest=$1; sub(/\/32$/, "", dest)
+            via=""; iface=""; source=""; metric=""; scope=""
+            for (i=2; i<NF; i++) {
+                if ($i=="via") via=$(i+1)
+                if ($i=="dev") iface=$(i+1)
+                if ($i=="src") source=$(i+1)
+                if ($i=="metric") metric=$(i+1)
+                if ($i=="scope") scope=$(i+1)
+            }
+            if (dest=="unreachable" && $2=="default" && metric==guard) print "guard"
+            if (iface!=dev || source!=src) next
+            if (dest=="default" && via==gw && metric==10) print "default"
+            if (dest==gw && scope=="link" && via=="") print "gateway"
+        }'
+}
+
+clear_routes() {
+    local owned
+    owned=$(owned_routes "$@") || return 1
+    case "$owned" in *default*) mutate_ip -4 route del table "$1" default via "$2" dev "$3" src "$4" metric 10 || return 1 ;; esac
+    case "$owned" in *gateway*) mutate_ip -4 route del table "$1" "$2/32" dev "$3" scope link src "$4" || return 1 ;; esac
+    case "$owned" in *guard*) mutate_ip -4 route del unreachable default table "$1" metric "$5" || return 1 ;; esac
+    return 0
+}
+
+has_address() {
+    printf '%s\n' "$1" | awk -v dev="$2" -v addr="$3" '
+        { sub(/@.*/, "", $2) }
+        $2==dev && $4==addr { found=1 }
+        END { exit !found }'
+}
+
+usb_identity() {
+    local current links
+    if current=$(ifindex "$USB") && [ -n "$current" ]; then
+        if [ "$current" = "$USB_INDEX" ]; then echo original; else echo replaced; fi
+        return
+    fi
+    # A failed sysfs read alone cannot confirm that the cable was unplugged.
+    links=$(ip -o link show) || return 1
+    printf '%s\n' "$links" | awk -F': ' -v usb="$USB" '
+        { sub(/@.*/, "", $2); if ($2==usb) found=1 }
+        END { print found ? "unknown" : "missing" }'
+}
+
+clear_usb_address() {
+    local addresses
+    case "$(usb_identity)" in original) ;; missing|replaced) return 0 ;; *) return 1 ;; esac
+    addresses=$(ip -4 -o addr show dev "$USB") || return 1
+    has_address "$addresses" "$USB" "$USB_RETURN/32" || return 0
+    mutate_ip address del "$USB_RETURN/32" dev "$USB"
+}
+
+clear_clsact() {
+    local current ingress egress
+    [ "$CLSACT_CREATED" = 1 ] || return 0
+    case "$(usb_identity)" in original) ;; missing|replaced) return 0 ;; *) return 1 ;; esac
+    current=$(tc qdisc show dev "$USB") || return 1
+    case "$current" in
+        *clsact*)
+            ingress=$(tc filter show dev "$USB" ingress) || return 1
+            egress=$(tc filter show dev "$USB" egress) || return 1
+            [ -z "$ingress$egress" ] || return 0
+            mutate_tc qdisc del dev "$USB" clsact || return 1 ;;
+    esac
+    write_state CLSACT_CREATED 0
 }
 
 clear_tc() {
-    [ "$(ifindex "$USB")" = "$(cat "$(state_file usb.index)" 2>/dev/null)" ] || return 0
     [ -s "$(state_file tc.dst.hex)" ] || return 0
+    case "$(usb_identity)" in original) ;; missing|replaced) return 0 ;; *) return 1 ;; esac
     text=$(tc filter show dev "$USB" ingress pref "$TC_PREF") || return 1
     [ -n "$text" ] || return 0
     expected_hash=$(cat "$(state_file tc.hash)" 2>/dev/null)
@@ -601,24 +683,15 @@ cleanup_locked() {
         *) cleanup_ok=0 ;;
     esac
     [ "$cleanup_ok" = 1 ] || { mark_recovery "policy rule cleanup incomplete"; return 1; }
-    del_route_exact "$TABLE_VETH" default via "$(up_get GATEWAY)" dev "$ETH" src "$address_host" metric 10 || cleanup_ok=0
-    del_route_exact "$TABLE_VETH" "$(up_get GATEWAY)/32" dev "$ETH" scope link src "$address_host" || cleanup_ok=0
-    del_route_exact "$TABLE_USB" default via "$(up_get PC_GATEWAY)" dev "$USB" src "$(up_get USB_IP)" metric 10 || cleanup_ok=0
-    del_route_exact "$TABLE_USB" "$(up_get PC_GATEWAY)/32" dev "$USB" scope link src "$(up_get USB_IP)" || cleanup_ok=0
-    if route_state=$(ip -4 route show table "$TABLE_VETH") && printf '%s\n' "$route_state" | grep -q "unreachable default metric $UNREACH_VETH"; then
-        ip -4 route del unreachable default table "$TABLE_VETH" metric "$UNREACH_VETH" || cleanup_ok=0
-    fi
-    if route_state=$(ip -4 route show table "$TABLE_USB") && printf '%s\n' "$route_state" | grep -q "unreachable default metric $UNREACH_USB"; then
-        ip -4 route del unreachable default table "$TABLE_USB" metric "$UNREACH_USB" || cleanup_ok=0
-    fi
-    if [ "$(ifindex "$USB")" = "$(cat "$(state_file usb.index)" 2>/dev/null)" ] && ip -4 addr show dev "$USB" | grep -q " $(up_get USB_IP)/32 "; then
-        ip address del "$(up_get USB_IP)/32" dev "$USB" || cleanup_ok=0
-    fi
+    clear_routes "$TABLE_VETH" "$VETH_GATEWAY" "$ETH" "$address_host" "$UNREACH_VETH" &&
+        clear_routes "$TABLE_USB" "$GATEWAY" "$USB" "$USB_RETURN" "$UNREACH_USB" &&
+        clear_usb_address && clear_clsact || { mark_recovery "route, address or clsact cleanup incomplete"; return 1; }
     if [ "$(ifindex "$ETH")" = "$(cat "$(state_file eth.index)" 2>/dev/null)" ] && [ "$(ifindex "$PEER")" = "$(cat "$(state_file peer.index)" 2>/dev/null)" ] && [ "$(iflink "$ETH")" = "$(cat "$(state_file peer.index)" 2>/dev/null)" ] && [ "$(iflink "$PEER")" = "$(cat "$(state_file eth.index)" 2>/dev/null)" ]; then
         record_before "ip link del $ETH"; ip link del "$ETH" || cleanup_ok=0
     elif [ -e "/sys/class/net/$ETH" ] || [ -e "/sys/class/net/$PEER" ]; then cleanup_ok=0; fi
     if [ "$cleanup_ok" = 1 ]; then
-        set_upstream_state IDLE; rm -f "$(state_file helper.pid)" "$(state_file agent.info)" "$(state_file watch.pid)" "$(state_file starter.pid)" "$(state_file error)"; return 0
+        set_upstream_state IDLE || return 1
+        rm -f "$(state_file helper.pid)" "$(state_file agent.info)" "$(state_file watch.pid)" "$(state_file starter.pid)" "$(state_file error)"; return 0
     fi
     mark_recovery "cleanup incomplete; journal lists owned objects"; return 1
 }
@@ -641,6 +714,29 @@ status_cmd() {
       ''|IDLE) emit UPSTREAM_STATE IDLE;;
       *) emit UPSTREAM_STATE RECOVERY_REQUIRED; emit ERROR_CODE STATE_INVALID; return 1;; esac
 }
+health_error() {
+    emit UPSTREAM_HEALTH ERROR
+    emit ERROR_CODE "$1"
+    emit FAILED_CHECK "$2"
+    exit 1
+}
+
+check_routes() {
+    local owned
+    owned=$(owned_routes "$1" "$2" "$3" "$4" "$5") || health_error HEALTH_QUERY_FAILED ROUTE_QUERY
+    case "$owned" in *default*) ;; *) health_error INTEGRITY_LOST "${6}_DEFAULT_ROUTE" ;; esac
+    case "$owned" in *gateway*) ;; *) health_error INTEGRITY_LOST "${6}_GATEWAY_ROUTE" ;; esac
+    case "$owned" in *guard*) ;; *) health_error INTEGRITY_LOST "${6}_GUARD" ;; esac
+}
+
+check_ipt() {
+    local check table
+    check=$1; table=$2; shift 2
+    ipt -t "$table" -C "$@" >/dev/null 2>&1 && return 0
+    [ "$?" = 1 ] && health_error INTEGRITY_LOST "$check"
+    health_error HEALTH_QUERY_FAILED "$check"
+}
+
 health_cmd() {
     validate_state_path
     state=$(up_get UPSTREAM_STATE 2>/dev/null); emit UPSTREAM_STATE "${state:-IDLE}"
@@ -648,26 +744,40 @@ health_cmd() {
         case "$state" in ''|IDLE) ;; *) emit UPSTREAM_HEALTH ERROR; emit ERROR_CODE RECOVERY_REQUIRED; return 1;; esac
         emit UPSTREAM_HEALTH IDLE; return 0;
     }
-    load_state || { emit UPSTREAM_HEALTH ERROR; emit ERROR_CODE INTEGRITY_LOST; emit FAILED_CHECK STATE; return 1; }
-    failcheck=
-    [ "$BASE_STARTED" = "$(cfg_get STARTED_AT)" ] || failcheck=BASE_SESSION
-    [ "$(cfg_get STATE)" = ACTIVE ] && [ "$BASE_DEADLINE" = "$(cfg_get DEADLINE_UPTIME)" ] || failcheck=BASE_SESSION
-    [ "$(now_uptime)" -lt "$BASE_DEADLINE" ] || failcheck=DEADLINE
-    helper_alive || failcheck=HELPER_PID
-    validate_agent || failcheck=AGENT_INFO
-    [ "$(ifindex "$USB")" = "$USB_INDEX" ] || failcheck=USB_IFINDEX
-    [ "$(ifindex "$ETH")" = "$ETH_INDEX" ] || failcheck=VETH_IFINDEX
-    upstream_routes=$(ip -4 route show table "$TABLE_USB") || failcheck=ROUTE_QUERY
-    printf '%s\n' "$upstream_routes" | grep -Fq "default via $GATEWAY dev $USB src $USB_RETURN metric 10" || failcheck=USB_DEFAULT_ROUTE
-    ipt -t raw -C OUTPUT -j "$RAW" >/dev/null 2>&1 &&
-      ipt -t raw -C "$RAW" -o "$ETH" -s "$ADDRESS/32" -j CT --notrack >/dev/null 2>&1 &&
-      ipt -t nat -C POSTROUTING -j "$NAT" >/dev/null 2>&1 &&
-      ipt -t nat -C "$NAT" -s "$ADDRESS/32" -o "$USB" -j SNAT --to-source "$USB_RETURN" >/dev/null 2>&1 || failcheck=FIREWALL
-    upstream_tc=$(tc filter show dev "$USB" ingress pref "$TC_PREF") || failcheck=TC_QUERY
+    load_state || health_error INTEGRITY_LOST STATE
+    [ "$BASE_STARTED" = "$(cfg_get STARTED_AT)" ] && [ "$(cfg_get STATE)" = ACTIVE ] &&
+        [ "$BASE_DEADLINE" = "$(cfg_get DEADLINE_UPTIME)" ] || health_error INTEGRITY_LOST BASE_SESSION
+    [ "$(now_uptime)" -lt "$BASE_DEADLINE" ] || health_error INTEGRITY_LOST DEADLINE
+    helper_alive || health_error INTEGRITY_LOST HELPER_PID
+    validate_agent || health_error INTEGRITY_LOST AGENT_INFO
+    [ "$(ifindex "$USB")" = "$USB_INDEX" ] || health_error INTEGRITY_LOST USB_IFINDEX
+    [ "$(ifindex "$ETH")" = "$ETH_INDEX" ] && [ "$(ifindex "$PEER")" = "$PEER_INDEX" ] ||
+        health_error INTEGRITY_LOST VETH_IFINDEX
+    addresses=$(ip -4 -o addr show) || health_error HEALTH_QUERY_FAILED ADDRESS_QUERY
+    has_address "$addresses" "$USB" "$USB_RETURN/32" || health_error INTEGRITY_LOST USB_RETURN_ADDRESS
+    has_address "$addresses" "$ETH" "$ADDRESS/30" || health_error INTEGRITY_LOST VETH_ADDRESS
+    has_address "$addresses" "$PEER" "$VETH_GATEWAY/30" || health_error INTEGRITY_LOST PEER_ADDRESS
+    check_routes "$TABLE_USB" "$GATEWAY" "$USB" "$USB_RETURN" "$UNREACH_USB" USB
+    check_routes "$TABLE_VETH" "$VETH_GATEWAY" "$ETH" "$ADDRESS" "$UNREACH_VETH" VETH
+    root_rule=$(ip -4 rule show pref "$RULE_ROOT") || health_error HEALTH_QUERY_FAILED POLICY_QUERY
+    return_rule=$(ip -4 rule show pref "$RULE_RETURN") || health_error HEALTH_QUERY_FAILED POLICY_QUERY
+    [ "$(owned_rule_state "$root_rule" "$RULE_ROOT" "$ADDRESS" lo 0-0 "$TABLE_VETH")" = delete ] ||
+        health_error INTEGRITY_LOST ROOT_POLICY
+    [ "$(owned_rule_state "$return_rule" "$RULE_RETURN" "$ADDRESS" "$PEER" '' "$TABLE_USB")" = delete ] ||
+        health_error INTEGRITY_LOST RETURN_POLICY
+    check_ipt RAW_HOOK raw OUTPUT -j "$RAW"
+    check_ipt RAW_RULE raw "$RAW" -o "$ETH" -s "$ADDRESS/32" -j CT --notrack
+    check_ipt FORWARD_HOOK filter FORWARD -j "$FWD"
+    check_ipt FORWARD_RULE filter "$FWD" -i "$PEER" -o "$USB" -s "$ADDRESS/32" -j ACCEPT
+    check_ipt FORWARD_GUARD filter "$FWD" -i "$PEER" -j DROP
+    check_ipt INPUT_HOOK filter INPUT -j "$INPUT"
+    check_ipt INPUT_RULE filter "$INPUT" -i "$ETH" -d "$ADDRESS/32" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    check_ipt NAT_HOOK nat POSTROUTING -j "$NAT"
+    check_ipt NAT_RULE nat "$NAT" -s "$ADDRESS/32" -o "$USB" -j SNAT --to-source "$USB_RETURN"
+    upstream_tc=$(tc filter show dev "$USB" ingress pref "$TC_PREF") || health_error HEALTH_QUERY_FAILED TC_QUERY
     printf '%s\n' "$upstream_tc" | grep -Fq "$(cat "$(state_file tc.dst.hex)")/ffffffff at 16" &&
-      printf '%s\n' "$upstream_tc" | grep -Fq "Ingress Redirect to device $ETH)" || failcheck=TC_RETURN
-    [ -n "$failcheck" ] && { emit UPSTREAM_HEALTH ERROR; emit ERROR_CODE INTEGRITY_LOST; emit FAILED_CHECK "$failcheck"; return 1; }
-    emit UPSTREAM_HEALTH CONFIG_INTACT; emit UPSTREAM_NET_ID "$(up_get NET_ID)"; emit UPSTREAM_HANDLE "$(up_get HANDLE)"; return 0
+        printf '%s\n' "$upstream_tc" | grep -Fq "Ingress Redirect to device $ETH)" || health_error INTEGRITY_LOST TC_RETURN
+    emit UPSTREAM_HEALTH CONFIG_INTACT; emit UPSTREAM_NET_ID "$NET_ID"; emit UPSTREAM_HANDLE "$HANDLE"
 }
 
 watch_cmd() {

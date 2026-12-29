@@ -57,6 +57,7 @@ public final class MainActivity extends Activity {
     private static final String STATE = "state";
     private static final String MESSAGE = "message";
     private static final String DETAIL = "detail";
+    private static final String HOTSPOT_REQUIRED = "未检测到已开启的 Wi-Fi 热点。请开启热点后重新点击“检查设备”。";
     private static final int REQUEST_NOTIFICATIONS = 4061;
     private static final int REQUEST_VPN = 4062;
     private static final int REQUEST_EXPORT = 4063;
@@ -126,6 +127,7 @@ public final class MainActivity extends Activity {
     private String detectedHotspotIp;
     private String detectedHotspotSubnet;
     private String lastProbeRaw = "";
+    private String lastProbeError = "";
     private String serviceState = "IDLE";
     private StartRequest pendingStart;
     private boolean pendingStartLost;
@@ -769,10 +771,14 @@ public final class MainActivity extends Activity {
     private void applyProbe(RootBridge.Result result, boolean currentState, boolean currentPhoneState) {
         lastProbeRaw = safe(result.raw);
         String root = value(result, "ROOT");
+        boolean ok = result.success() && "1".equals(root);
         String usb = value(result, "USB_IFACES");
-        detectedHotspotIface = value(result, "HOTSPOT_IF");
-        detectedHotspotIp = value(result, "HOTSPOT_IP");
-        detectedHotspotSubnet = value(result, "HOTSPOT_SUBNET");
+        String hotspotIface = value(result, "HOTSPOT_IF");
+        boolean tethered = ok && "1".equals(value(result, "TETHERED"))
+                && !hotspotIface.isEmpty() && !"UNKNOWN".equals(hotspotIface);
+        detectedHotspotIface = tethered ? hotspotIface : "";
+        detectedHotspotIp = tethered ? value(result, "HOTSPOT_IP") : "";
+        detectedHotspotSubnet = tethered ? value(result, "HOTSPOT_SUBNET") : "";
         detectedUsbIfaces.clear();
         Set<String> unique = new LinkedHashSet<>();
         for (String iface : usb.split(",")) {
@@ -799,18 +805,19 @@ public final class MainActivity extends Activity {
             hotspot += "  " + detectedHotspotSubnet;
         }
         hotspotInfo.setText("热点接口\n" + hotspot);
-        boolean ok = result.success() && "1".equals(root);
-        String error = value(result, "MESSAGE");
-        if (error.isEmpty()) error = "Root 或设备接口不可用。";
+        lastProbeError = ok ? "" : value(result, "MESSAGE");
+        if (!ok && lastProbeError.isEmpty()) lastProbeError = "Root 或设备接口不可用。";
         probeTime.setText(ok
                 ? "已完成手动检测。只读字段可能因系统版本缺失。\nUSB_MODE=" + display(value(result, "USB_MODE"))
                         + "  MOBILE_DATA=" + display(value(result, "MOBILE_DATA"))
-                : "设备检测失败：" + error);
+                : "设备检测失败：" + lastProbeError);
         if (currentState) {
-            if (ok) {
+            if (ok && !tethered) {
+                showHotspotRequired();
+            } else if (ok) {
                 setStatus("已检查", "设备信息已读取，可以核对配置后开始。", "仍需手动确认电脑 ICS 和热点状态。", TEAL_DARK);
             } else {
-                setStatus("检查有问题", error, "请在“诊断”页查看原始返回。", Color.rgb(166, 60, 44));
+                setStatus("检查有问题", lastProbeError, "请在“诊断”页查看原始返回。", Color.rgb(166, 60, 44));
             }
             String keyInfo = "ROOT=" + display(root) + "\nUSB_IFACES=" + display(usb)
                     + "\nHOTSPOT_IF=" + display(detectedHotspotIface)
@@ -822,6 +829,10 @@ public final class MainActivity extends Activity {
             diagnostics.setText(keyInfo + (lastProbeRaw.isEmpty() ? "" : "\n\n" + lastProbeRaw));
         }
         if (currentPhoneState) updatePhoneInfo(result);
+    }
+
+    private void showHotspotRequired() {
+        setStatus("热点未就绪", HOTSPOT_REQUIRED, "热点开启后才能开始共享。", Color.rgb(166, 60, 44));
     }
 
     private void updatePhoneInfo(RootBridge.Result result) {
@@ -838,9 +849,10 @@ public final class MainActivity extends Activity {
     }
 
     private void showProbeFailure(String failure, boolean currentState) {
+        lastProbeError = "无法读取设备状态，请重新检查设备。";
         probeTime.setText("设备检测失败：" + safe(failure));
         if (!currentState) return;
-        setStatus("检查失败", "无法读取设备状态。", safe(failure), Color.rgb(166, 60, 44));
+        setStatus("检查失败", lastProbeError, safe(failure), Color.rgb(166, 60, 44));
         diagnostics.setText("probe 异常：" + safe(failure));
     }
 
@@ -891,6 +903,7 @@ public final class MainActivity extends Activity {
                     .putString(STATE, "IDLE").putString(MESSAGE, "设备检查完成，当前没有应用登记的共享配置")
                     .putString(DETAIL, result.raw).apply();
             applyServiceState("IDLE", "设备检查完成，当前没有应用登记的共享配置", result.raw);
+            if (lastProbeError.isEmpty() && "".equals(detectedHotspotIface)) showHotspotRequired();
         }
     }
 
@@ -901,6 +914,10 @@ public final class MainActivity extends Activity {
             return;
         }
         stateGeneration++;
+        if (!lastProbeError.isEmpty()) {
+            releaseOperation(ticket, lastProbeError, Color.rgb(166, 60, 44));
+            return;
+        }
         final String usb = selected(usbSpinner);
         final String hotspot = selected(hotspotSpinner);
         final String phone = phoneAddress.getText().toString().trim();
@@ -909,7 +926,11 @@ public final class MainActivity extends Activity {
         final boolean phoneVpn = phoneVpnCheck.isChecked();
         final boolean compatUpstream = compatUpstreamCheck.isChecked();
         final int runtimeSeconds = selectedRuntimeSeconds();
-        if (!detectedUsbIfaces.contains(usb) || detectedHotspotIface == null || !detectedHotspotIface.equals(hotspot)) {
+        if ("".equals(detectedHotspotIface)) {
+            releaseOperation(ticket, HOTSPOT_REQUIRED, Color.rgb(166, 60, 44));
+            return;
+        }
+        if (!detectedUsbIfaces.contains(usb) || !hotspot.equals(detectedHotspotIface)) {
             releaseOperation(ticket, "请先点击“检查设备”，并确认 USB 与热点接口已检测到。", Color.rgb(166, 60, 44));
             return;
         }

@@ -25,7 +25,8 @@ if [ -n "$HEALTH_QUERY_ERROR" ]; then
   case "$kind $*" in *"$HEALTH_QUERY_ERROR"*) exit 4 ;; esac
 fi
 case "$kind $*" in
-  "ip -o link show dev "*) echo '1: rndis0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500'; exit 0 ;;
+  "ip -o link show dev rndis0") echo "1: rndis0: ${USB_LINK:-<BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500}"; exit 0 ;;
+  "ip -o link show dev wlan2") echo '2: wlan2: <NO-CARRIER,UP> mtu 1500 state DOWN'; exit 0 ;;
   "ip -4 -o addr show dev rndis0") echo '1: rndis0    inet 192.168.137.2/24 scope global rndis0'; echo '1: rndis0    inet 192.168.137.3/32 scope global rndis0'; exit 0 ;;
   "ip -4 -o addr show dev wlan2") echo '2: wlan2    inet 10.238.212.35/24 scope global wlan2'; exit 0 ;;
   "ip -4 -o addr show dev tun0") echo '3: tun0    inet 10.253.253.1/32 scope global tun0'; exit 0 ;;
@@ -139,6 +140,21 @@ def test_usb_unavailable_is_waiting_not_active(environment):
     result = run(HEALTH_MISSING="-o link show dev rndis0")
     assert "ERROR_CODE=TEMPORARY_UNAVAILABLE" in result.stdout
     assert "FAILED_CHECK=USB_LINK_MISSING" in result.stdout
+
+
+@pytest.mark.parametrize("link", ["<NO-CARRIER,UP> mtu 1500", "<UP> mtu 1500 state DOWN"])
+def test_usb_carrier_loss_is_not_active(environment, link):
+    _, run = environment
+    result = run(USB_LINK=link)
+    assert "ERROR_CODE=TEMPORARY_UNAVAILABLE" in result.stdout
+    assert "FAILED_CHECK=USB_LINK_DOWN" in result.stdout
+
+
+def test_usb_unknown_state_and_idle_hotspot_are_accepted(environment):
+    _, run = environment
+    result = run(USB_LINK="<UP> mtu 1500 state UNKNOWN")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "STATE=ACTIVE" in result.stdout
 
 
 def test_idle_and_unfinished_state(environment):

@@ -375,9 +375,8 @@ public final class RelayService extends VpnService {
                 recoverConnection("手机 VPN 或 TUN 路由状态已丢失", status.raw + phoneStatistics());
                 return;
             }
-        } else if (!status.success()) {
-            if (canRepairUpstream(status)) recoverUpstream("兼容网络状态异常", status.raw);
-            else recoverConnection("配置状态异常", status.raw);
+        } else if (!status.success() && !canRepairUpstream(status)) {
+            recoverConnection("配置状态异常", status.raw);
             return;
         } else if (phoneRequested && (phoneTunnel == null || !phoneTunnel.isRunning()
                 || !"ACTIVE".equals(status.value("PHONE_STATE")))) {
@@ -386,10 +385,9 @@ public final class RelayService extends VpnService {
         } else if (!"ACTIVE".equals(status.value("STATE"))) {
             recoverConnection("原配置已结束", status.raw);
             return;
-        } else if (compatRequested && !"ACTIVE".equals(status.value("UPSTREAM_STATE"))) {
-            recoverUpstream("应用兼容网络已结束", status.raw);
-            return;
         }
+        // The upstream watchdog can stop before the next tick after USB removal.
+        // Check the base link first so a missing USB interface uses the normal wait window.
         RootBridge.Result health = RootBridge.run(this, "health");
         if (!health.success()) {
             if ("HEALTH_QUERY_FAILED".equals(health.value("ERROR_CODE")) && ++healthQueryFailures < 3) {

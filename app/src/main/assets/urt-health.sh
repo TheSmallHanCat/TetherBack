@@ -62,6 +62,7 @@ valid_interface "$USB_IF" && valid_interface "$HOTSPOT_IF" || problem RECOVERY_R
 
 usb_link=$("$IP_CMD" -o link show dev "$USB_IF" 2>/dev/null) || problem TEMPORARY_UNAVAILABLE USB_LINK_MISSING "USB interface is unavailable"
 hotspot_link=$("$IP_CMD" -o link show dev "$HOTSPOT_IF" 2>/dev/null) || problem TEMPORARY_UNAVAILABLE HOTSPOT_LINK_MISSING "hotspot interface is unavailable"
+case "$usb_link " in *NO-CARRIER*|*' state DOWN '*) problem TEMPORARY_UNAVAILABLE USB_LINK_DOWN "USB interface is down" ;; esac
 case "$usb_link" in *'<UP,'*|*',UP,'*|*',UP>'*|*'<UP>'*) ;; *) problem TEMPORARY_UNAVAILABLE USB_LINK_DOWN "USB interface is down" ;; esac
 case "$hotspot_link" in *'<UP,'*|*',UP,'*|*',UP>'*|*'<UP>'*) ;; *) problem TEMPORARY_UNAVAILABLE HOTSPOT_LINK_DOWN "hotspot interface is down" ;; esac
 usb_addr=$("$IP_CMD" -4 -o addr show dev "$USB_IF" 2>/dev/null) || problem HEALTH_QUERY_FAILED USB_ADDRESS_QUERY "cannot inspect USB address"
